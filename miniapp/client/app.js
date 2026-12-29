@@ -8,7 +8,7 @@ const VIEW_KEY = 'paper-reader:view';
 const LAST_KEY = 'paper-reader:lastArticle';
 
 const S = {
-  settings: { defaultModel: '', baseUrl: '', hasKey: false, keySource: 'none' },
+  settings: { defaultModel: '', modelSource: 'mcode' },
   models: [],
   articles: [],
   current: null,
@@ -81,9 +81,29 @@ function formatTime(ts) {
   return (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hm;
 }
 
+function modelKeyLabel(key) {
+  if (!key) return '默认模型';
+  const hit = S.models.find((m) => m.key === key);
+  return hit ? hit.label : key;
+}
+
+function defaultModelKey() {
+  const keys = S.models.map((m) => m.key);
+  if (S.settings.defaultModel && keys.includes(S.settings.defaultModel)) return S.settings.defaultModel;
+  return (S.models[0] && S.models[0].key) || S.settings.defaultModel || '';
+}
+
+function usableModelKey() {
+  const stored = (S.current && S.current.model) || '';
+  if (!stored) return '';
+  // 目录加载成功后，旧版本留下的模型名（不在 MCode 目录里）视为未选择，回退默认模型
+  if (S.models.length && !S.models.some((m) => m.key === stored)) return '';
+  return stored;
+}
+
 function currentModel() {
-  if (S.current && S.current.model) return S.current.model;
-  return S.settings.defaultModel || (S.models.length ? S.models[0] : 'MiniMax-M4');
+  const key = usableModelKey() || defaultModelKey();
+  return key ? modelKeyLabel(key) : 'MCode';
 }
 
 function initTheme() {
@@ -171,16 +191,9 @@ async function reloadSettings() {
 function renderKeyStatus() {
   const el = $('key-status');
   if (!el) return;
-  const src = S.settings.keySource;
-  el.classList.toggle('is-warn', !S.settings.hasKey);
-  if (src === 'app') el.textContent = 'Key 已配置';
-  else if (src === 'pdf2zh') el.textContent = 'Key 来自 pdf2zh';
-  else el.textContent = '未配置 Key';
-  el.title = src === 'app'
-    ? '正在使用本应用内保存的 API Key'
-    : src === 'pdf2zh'
-      ? '正在使用本机 PDFMathTranslate 配置里的 API Key'
-      : '点开「设置」填写 API Key';
+  el.classList.remove('is-warn');
+  el.textContent = 'AI 来自 MCode';
+  el.title = '翻译与对话由 MiniMax Code 的 Agent 提供，无需 API Key';
 }
 
 async function loadModels(force = false) {
@@ -194,15 +207,24 @@ async function loadModels(force = false) {
 function renderModelSelect() {
   const sel = $('model-select');
   if (!sel) return;
-  const models = S.models.length ? S.models.slice() : [S.settings.defaultModel || 'MiniMax-M4'];
-  const chosen = (S.current && S.current.model) || S.settings.defaultModel || models[0];
-  if (chosen && !models.includes(chosen)) models.unshift(chosen);
+  const models = S.models.slice();
+  const fallback = defaultModelKey();
+  const stored = usableModelKey();
+  const chosen = stored || fallback;
+  if (chosen && !models.some((m) => m.key === chosen)) models.unshift({ key: chosen, label: modelKeyLabel(chosen) });
   sel.replaceChildren();
-  for (const m of models) {
+  if (!models.length) {
     const o = document.createElement('option');
-    o.value = m;
-    o.textContent = m;
+    o.value = '';
+    o.textContent = '默认模型';
     sel.append(o);
+  } else {
+    for (const m of models) {
+      const o = document.createElement('option');
+      o.value = m.key;
+      o.textContent = m.label || m.key;
+      sel.append(o);
+    }
   }
   sel.value = chosen;
   sel.disabled = !S.current;
@@ -211,8 +233,10 @@ function renderModelSelect() {
 
 async function onModelChange() {
   if (!S.current) return;
-  const model = $('model-select').value;
-  const prev = S.current.model || '';
+  const picked = $('model-select').value;
+  const defaultKey = defaultModelKey();
+  const model = picked === defaultKey ? '' : picked;
+  const prev = usableModelKey();
   if (model === prev) return;
   S.current.model = model;
   renderModelSelect();
@@ -222,7 +246,7 @@ async function onModelChange() {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model }),
     });
-    showToast('本文献已切换模型：' + model);
+    showToast('本文献已切换模型：' + (model ? modelKeyLabel(model) : '默认（' + modelKeyLabel(defaultKey) + '）'));
   } catch (err) {
     S.current.model = prev;
     renderModelSelect();
@@ -232,46 +256,39 @@ async function onModelChange() {
 
 function openSettings() {
   const dlg = $('settings-dialog');
-  $('set-key').value = '';
-  $('set-base').value = S.settings.baseUrl || '';
-  const hint = $('key-hint');
-  if (S.settings.keySource === 'app') hint.textContent = '已在 App 内保存 API Key；留空则保持不变。';
-  else if (S.settings.keySource === 'pdf2zh') hint.textContent = '已自动读取本机 PDFMathTranslate 配置里的 Key；如需更换请在此填写。';
-  else hint.textContent = '尚未检测到 API Key，请填写你的 MiniMax Key。';
   const setSel = $('set-model');
   setSel.replaceChildren();
-  const list = S.models.length ? S.models : [S.settings.defaultModel || 'MiniMax-M4'];
-  for (const m of list) {
-    if (!m) continue;
+  if (!S.models.length) {
     const o = document.createElement('option');
-    o.value = m;
-    o.textContent = m;
+    o.value = '';
+    o.textContent = '默认模型';
     setSel.append(o);
+  } else {
+    for (const m of S.models) {
+      const o = document.createElement('option');
+      o.value = m.key;
+      o.textContent = m.label || m.key;
+      setSel.append(o);
+    }
+    setSel.value = defaultModelKey();
   }
-  setSel.value = S.settings.defaultModel || list[0] || '';
   if (!dlg.open) dlg.showModal();
 }
 
 async function saveSettings() {
-  const keyInput = $('set-key');
-  const apiKey = keyInput.value.trim();
-  const baseUrl = $('set-base').value.trim();
   const defaultModel = $('set-model').value;
-  const body = { baseUrl: baseUrl || 'https://api.minimax.cn/v1', defaultModel };
-  if (apiKey) body.apiKey = apiKey;
   const btn = $('set-save');
   btn.disabled = true;
   try {
     const updated = await api('/api/settings', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ defaultModel }),
     });
     S.settings = updated;
     await loadModels(true);
     renderKeyStatus();
     renderModelSelect();
-    keyInput.value = '';
     $('settings-dialog').close();
     showToast('设置已保存');
   } catch (err) {
@@ -1028,7 +1045,7 @@ function buildMessage(msg) {
   wrap.className = 'msg ' + (isUser ? 'msg-user' : 'msg-assistant');
   const role = document.createElement('div');
   role.className = 'msg-role';
-  role.textContent = isUser ? '我' : ('AI' + (msg.model ? ' · ' + msg.model : ''));
+  role.textContent = isUser ? '我' : ('AI' + (msg.model ? ' · ' + modelKeyLabel(msg.model) : ''));
   wrap.append(role);
   if (isUser) {
     const parsed = parseUserContent(msg.content);
@@ -1061,7 +1078,7 @@ function renderChat() {
   }
   if (!S.chat.length && !S.chatSending) {
     emptyEl.hidden = false;
-    emptyEl.textContent = '还没有对话。选中文字点「问 AI」，或在下方输入问题；这段会话只属于当前这篇文献。';
+    emptyEl.textContent = '还没有对话。选中文字点「问 AI」，或在下方输入问题；这段会话只属于当前这篇文献。首次发送时若弹出 MCode 授权，请选择允许。';
     return;
   }
   emptyEl.hidden = true;
@@ -1074,7 +1091,7 @@ function renderChat() {
     role.textContent = 'AI · ' + currentModel();
     const pending = document.createElement('div');
     pending.className = 'msg-pending';
-    pending.textContent = '正在思考…';
+    pending.textContent = '正在思考…（首次使用若弹出授权，请在弹窗中允许）';
     wrap.append(role, pending);
     listEl.append(wrap);
   }
@@ -1209,7 +1226,7 @@ function renderPagePanel() {
     return;
   }
   if (hasRecord) {
-    meta.textContent = S.pageData.paragraphs.length + ' 段 · ' + (S.pageData.model || '默认模型') + ' · ' + formatTime(S.pageData.translatedAt);
+    meta.textContent = S.pageData.paragraphs.length + ' 段 · ' + modelKeyLabel(S.pageData.model) + ' · ' + formatTime(S.pageData.translatedAt);
     empty.hidden = true;
     list.hidden = false;
     list.replaceChildren();
@@ -1641,7 +1658,7 @@ function bindEvents() {
   dlg.addEventListener('click', (e) => {
     if (e.target === dlg) dlg.close();
   });
-  dlg.addEventListener('close', () => { $('set-key').value = ''; });
+
 }
 
 /* ------------------------------ 启动 ------------------------------ */

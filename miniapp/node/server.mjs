@@ -2,15 +2,8 @@
 import { createServer } from 'node:http';
 import { readFile, writeFile, rename, mkdir, rm, stat } from 'node:fs/promises';
 import { join, normalize, sep, extname } from 'node:path';
-import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 
-const DEFAULT_MODEL = 'MiniMax-M4';
-const DEFAULT_BASE_URL = 'https://api.minimax.cn/v1';
-const FALLBACK_MODELS = [
-  'MiniMax-M4', 'MiniMax-M3.1-Flash', 'MiniMax-M3', 'MiniMax-M2.7',
-  'MiniMax-M2.7-highspeed', 'MiniMax-M2.5', 'MiniMax-M2.5-highspeed', 'DeepSeek-Flash',
-];
 const MAX_PDF_BYTES = 90 * 1024 * 1024;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const STATIC_TYPES = {
@@ -20,6 +13,9 @@ const STATIC_TYPES = {
   '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.wasm': 'application/wasm',
   '.bcmap': 'application/octet-stream', '.pfb': 'application/octet-stream', '.ttf': 'font/ttf',
 };
+// 各类 Agent 调用的等待上限（毫秒）。首次调用若遇到宿主授权弹窗，时间也计入其中。
+const AGENT_TIMEOUTS = { selection: 180000, pageChunk: 240000, chat: 300000, memory: 150000 };
+const MODELS_TTL_MS = 60000;
 
 class HttpError extends Error {
   constructor(status, code, message) {
@@ -68,110 +64,146 @@ export async function start(context) {
     await rename(tmp, path);
   }
 
+  // 旧版本把 API Key / 接口地址存在 settings.json；改用 MCode Agent 后不再需要，启动时清掉
+  {
+    const raw = await readJson(paths.settings, null);
+    if (raw && typeof raw === 'object' && ('apiKey' in raw || 'baseUrl' in raw)) {
+      await writeJsonAtomic(paths.settings, { defaultModel: typeof raw.defaultModel === 'string' ? raw.defaultModel : '' });
+    }
+  }
+
   async function readSettings() {
     const s = await readJson(paths.settings, {});
-    return {
-      defaultModel: typeof s.defaultModel === 'string' && s.defaultModel ? s.defaultModel : DEFAULT_MODEL,
-      baseUrl: typeof s.baseUrl === 'string' && s.baseUrl ? s.baseUrl : DEFAULT_BASE_URL,
-      apiKey: typeof s.apiKey === 'string' ? s.apiKey : '',
-    };
+    return { defaultModel: typeof s.defaultModel === 'string' ? s.defaultModel : '' };
   }
 
-  async function readPdf2zhKey() {
-    try {
-      const raw = await readFile(join(homedir(), '.config', 'PDFMathTranslate', 'config.json'), 'utf8');
-      const cfg = JSON.parse(raw);
-      const list = Array.isArray(cfg?.translators) ? cfg.translators : [];
-      const t = list.find((item) => item && item.name === 'openailiked');
-      const envs = t?.envs || {};
-      const key = typeof envs.OPENAILIKED_API_KEY === 'string' ? envs.OPENAILIKED_API_KEY.trim() : '';
-      const baseUrl = typeof envs.OPENAILIKED_BASE_URL === 'string' ? envs.OPENAILIKED_BASE_URL.trim() : '';
-      return { key, baseUrl };
-    } catch {
-      return { key: '', baseUrl: '' };
+  /* ------------------------------ MCode Agent 适配层 ------------------------------ */
+
+  const modelsCache = { at: 0, list: [], defaultKey: '' };
+
+  function mapAgentError(error) {
+    if (error instanceof HttpError) return error;
+    const code = String((error && error.code) || '');
+    const rawMsg = String((error && error.message) || error || '');
+    switch (code) {
+      case 'NOT_PERMITTED':
+        return new HttpError(403, 'AGENT_NOT_PERMITTED', '应用没有使用 MCode Agent 的权限声明，请更新插件后重试。');
+      case 'PERMISSION_DENIED':
+        return new HttpError(403, 'AGENT_DENIED', '「使用 Agent」权限已被关闭：请在插件详情里重新允许后重试。');
+      case 'APPROVAL_REQUIRED':
+        return new HttpError(409, 'AGENT_APPROVAL', '需要先在打开的 Mini App 页面里允许本应用使用 Agent，然后再试一次。');
+      case 'AGENT_UNAVAILABLE':
+        return new HttpError(503, 'AGENT_UNAVAILABLE', '当前无法使用 MCode Agent，请稍后重试。');
+      case 'BUSY': {
+        if (error && error.reason === 'rate_limited') {
+          return new HttpError(429, 'AGENT_RATE_LIMITED', 'MCode Agent 调用过于频繁，请稍等片刻再试。');
+        }
+        return new HttpError(409, 'AGENT_BUSY', 'MCode Agent 正忙，请稍后重试。');
+      }
+      case 'REQUEST_CANCELLED':
+        return new HttpError(499, 'AGENT_CANCELLED', 'Agent 请求已取消');
+      case 'AGENT_OUTCOME_UNKNOWN':
+        return new HttpError(502, 'AGENT_UNKNOWN', 'Agent 调用结果未知，请先确认上一轮是否已完成，再决定是否重试。');
+      case 'INVALID_ARGUMENTS':
+        return new HttpError(400, 'AGENT_INVALID', '所选模型当前不可用，请在顶部换一个模型：' + rawMsg.slice(0, 80));
+      case 'SESSION_NOT_FOUND':
+        return new HttpError(404, 'SESSION_NOT_FOUND', '这段 AI 会话已失效，请重新发送消息以开启新会话。');
+      default:
+        if (error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+          return new HttpError(504, 'AGENT_TIMEOUT', 'MCode Agent 响应超时，请稍后重试。');
+        }
+        return new HttpError(502, 'AGENT_FAILED', 'MCode Agent 调用失败：' + (code || rawMsg.slice(0, 120) || '未知错误'));
     }
   }
 
-  async function resolveKey(settings) {
-    if (settings.apiKey) return { key: settings.apiKey, source: 'app', baseUrl: '' };
-    const fromPdf2zh = await readPdf2zhKey();
-    if (fromPdf2zh.key) return { key: fromPdf2zh.key, source: 'pdf2zh', baseUrl: fromPdf2zh.baseUrl };
-    return { key: '', source: 'none', baseUrl: '' };
+  function selectionKey(selection) {
+    if (!selection || !selection.providerId || !selection.modelId) return '';
+    return String(selection.providerId) + '::' + String(selection.modelId);
   }
 
-  function resolveBaseUrl(settings, resolved) {
-    return (settings.baseUrl || resolved.baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, '');
-  }
-
-  async function callChat(model, messages, opts = {}) {
-    const settings = await readSettings();
-    const resolved = await resolveKey(settings);
-    if (!resolved.key) {
-      throw new HttpError(400, 'NO_API_KEY', '还没有配置 API Key：请在左下角「设置」里填写。');
-    }
-    const baseUrl = resolveBaseUrl(settings, resolved);
-    const timeoutMs = opts.timeoutMs || 180000;
-    const signal = AbortSignal.any([context.signal, AbortSignal.timeout(timeoutMs)]);
-    const body = { model, messages, temperature: opts.temperature ?? 0.3, stream: false };
+  async function loadModels(force = false) {
+    if (!force && modelsCache.at && Date.now() - modelsCache.at < MODELS_TTL_MS) return modelsCache;
     let res;
     try {
-      res = await fetch(baseUrl + '/chat/completions', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + resolved.key },
-        body: JSON.stringify(body),
-        signal,
-      });
+      res = await context.agent.models();
     } catch (error) {
-      if (context.signal.aborted) throw new HttpError(499, 'ABORTED', '请求已取消');
-      throw new HttpError(504, 'LLM_TIMEOUT', '模型接口超时或网络不可达，请稍后重试');
+      if (modelsCache.at) return modelsCache;
+      throw mapAgentError(error);
     }
-    if (!res.ok) {
-      let detail = '';
-      try {
-        const j = await res.json();
-        detail = String(j?.error?.message || j?.base_resp?.status_msg || '');
-      } catch { /* ignore */ }
-      if (res.status === 401 || res.status === 403) {
-        throw new HttpError(502, 'LLM_AUTH', 'API Key 无效或没有权限，请在「设置」里检查。');
-      }
-      throw new HttpError(502, 'LLM_HTTP', '模型接口返回 ' + res.status + (detail ? '：' + detail.slice(0, 160) : ''));
+    const list = [];
+    for (const m of Array.isArray(res && res.models) ? res.models : []) {
+      const key = selectionKey(m);
+      if (!key || list.some((x) => x.key === key)) continue;
+      list.push({ key, providerId: String(m.providerId), modelId: String(m.modelId), label: String(m.displayName || m.modelId) });
     }
-    const data = await res.json();
-    const raw = data?.choices?.[0]?.message?.content;
-    let text = '';
-    if (typeof raw === 'string') text = raw;
-    else if (Array.isArray(raw)) text = raw.map((p) => (typeof p === 'string' ? p : p?.text || '')).join('');
-    text = text.trim();
-    if (!text) {
-      const reason = String(data?.base_resp?.status_msg || '').slice(0, 160);
-      throw new HttpError(502, 'LLM_EMPTY', '模型没有返回内容' + (reason ? '：' + reason : ''));
-    }
-    return text;
+    modelsCache.list = list;
+    modelsCache.defaultKey = selectionKey(res && res.default);
+    modelsCache.at = Date.now();
+    return modelsCache;
   }
 
-  const modelsCache = { at: 0, ids: [] };
-  async function listModels(force = false) {
-    if (!force && modelsCache.ids.length && Date.now() - modelsCache.at < 5 * 60 * 1000) return modelsCache.ids;
-    const settings = await readSettings();
-    const resolved = await resolveKey(settings);
-    if (!resolved.key) return FALLBACK_MODELS.slice();
-    const baseUrl = resolveBaseUrl(settings, resolved);
+  async function resolveSelection(key) {
+    if (!key) return null;
     try {
-      const res = await fetch(baseUrl + '/models', {
-        headers: { authorization: 'Bearer ' + resolved.key },
-        signal: AbortSignal.any([context.signal, AbortSignal.timeout(15000)]),
-      });
-      if (res.ok) {
-        const j = await res.json();
-        const ids = Array.isArray(j?.data) ? j.data.map((m) => m?.id).filter((x) => typeof x === 'string' && x) : [];
-        if (ids.length) {
-          modelsCache.at = Date.now();
-          modelsCache.ids = ids;
-          return ids;
-        }
+      const catalog = await loadModels(false);
+      const hit = catalog.list.find((x) => x.key === key);
+      return hit ? { providerId: hit.providerId, modelId: hit.modelId } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 计算实际生效的模型 key：文章自选 > 全局默认 > Agent 目录默认。
+   * 这样即使全局默认还没手动保存，记录与界面也能显示真实的默认模型。
+   */
+  async function modelKeyFor(article) {
+    const settings = await readSettings();
+    const chosen = (article && article.model) || settings.defaultModel || '';
+    if (chosen) return chosen;
+    try {
+      const catalog = await loadModels(false);
+      return catalog.defaultKey || '';
+    } catch {
+      return '';
+    }
+  }
+
+  /**
+   * 调一次 MCode Agent。不传 onEvent：翻译/记忆类一次性调用不希望 Agent 弹工具授权，
+   * 无监听时宿主会自动拒绝工具请求并让模型继续；对话会话也一样，提示词已要求不调用工具。
+   */
+  async function runAgent(opts) {
+    const input = { text: opts.text };
+    if (opts.sessionId) input.sessionId = opts.sessionId;
+    if (opts.sessionId && opts.whenBusy) input.whenBusy = opts.whenBusy;
+    const model = await resolveSelection(opts.modelKey);
+    if (model) input.model = model;
+    const timeoutMs = opts.timeoutMs || 180000;
+    const signal = AbortSignal.any([context.signal, AbortSignal.timeout(timeoutMs)]);
+    let result;
+    try {
+      result = await context.agent.run(input, { signal });
+    } catch (error) {
+      throw mapAgentError(error);
+    }
+    if (result && result.status === 'finished') {
+      if (result.pendingQuestion) {
+        throw new HttpError(409, 'AGENT_QUESTION', 'AI 想先向你确认一些信息，请把问题描述得更明确后重新发送。');
       }
-    } catch { /* fall back */ }
-    return FALLBACK_MODELS.slice();
+      const text = typeof result.text === 'string' ? result.text.trim() : '';
+      if (!text) throw new HttpError(502, 'AGENT_EMPTY', 'Agent 没有返回内容，请重试。');
+      return { text, sessionId: result.sessionId || opts.sessionId || '' };
+    }
+    if (result && result.status === 'aborted') {
+      if (context.signal.aborted) throw new HttpError(499, 'ABORTED', '请求已取消');
+      throw new HttpError(504, 'AGENT_TIMEOUT', 'MCode Agent 响应超时，请稍后重试。');
+    }
+    if (result && result.status === 'error') {
+      const detail = String((result.error && (result.error.message || result.error.code)) || '').slice(0, 160);
+      throw new HttpError(502, 'AGENT_ERROR', 'MCode Agent 返回错误' + (detail ? '：' + detail : ''));
+    }
+    throw new HttpError(502, 'AGENT_STATUS', 'MCode Agent 返回了异常状态，请重试。');
   }
 
   function memoryDigest(mem) {
@@ -219,22 +251,24 @@ export async function start(context) {
     return out;
   }
 
-  async function translateSelection(text, articleTitle, model) {
+  const NO_TOOLS = '不要调用任何工具（不要读写文件、执行命令、搜索网络或使用 MCP），直接输出最终结果。';
+
+  async function translateSelection(text, articleTitle, modelKey) {
     const mem = await readJson(paths.memory, {});
     const digest = memoryDigest(mem);
-    const sys = [
-      '你是学术论文翻译助手。把用户选中的英文片段准确、通顺地翻译成简体中文。',
+    const prompt = [
+      '你是学术论文翻译助手。把下面用户选中的英文片段准确、通顺地翻译成简体中文。',
       '要求：术语准确、符合学术书面语；公式、符号、英文缩写原样保留；只输出译文，不要解释，不要加引号。',
+      NO_TOOLS,
       digest,
-    ].filter(Boolean).join('\n');
-    const user = (articleTitle ? '论文标题：' + articleTitle + '\n\n' : '') + text;
-    return callChat(model, [
-      { role: 'system', content: sys },
-      { role: 'user', content: user },
-    ], { temperature: 0.2, timeoutMs: 90000 });
+      articleTitle ? '论文标题：' + articleTitle : '',
+      '待翻译片段：\n' + text,
+    ].filter(Boolean).join('\n\n');
+    const out = await runAgent({ text: prompt, modelKey, timeoutMs: AGENT_TIMEOUTS.selection });
+    return out.text;
   }
 
-  async function translateParagraphs(paragraphs, title, model) {
+  async function translateParagraphs(paragraphs, title, modelKey) {
     const mem = await readJson(paths.memory, {});
     const digest = memoryDigest(mem);
     const results = [];
@@ -255,19 +289,20 @@ export async function start(context) {
       const sys = [
         '你是一名严谨的学术论文翻译助手，负责把英文论文完整、准确地译为简体中文。',
         '要求：忠实原文，术语准确并保持全文一致；公式、变量、缩写、引用标号（如 [1]、[10]）原样保留；不添加评论。',
-        '只输出合法 JSON 对象：{"translations":["第1段的中文译文","第2段的中文译文"]}，数组长度必须与输入段落数一致，不要输出多余文字。',
+        '只输出合法 JSON 对象：{"translations":["第1段的中文译文","第2段的中文译文"]}，数组长度必须与输入段落数一致，不要输出多余文字或代码块标记。',
+        NO_TOOLS,
         digest,
-      ].filter(Boolean).join('\n');
+      ].filter(Boolean).join('\n\n');
       const user = '论文标题：' + (title || '未命名') + '\n本页共 ' + part.length + ' 段，按顺序如下：\n'
         + part.map((p, i) => '[' + (i + 1) + '] ' + p).join('\n');
       let done = null;
       for (let attempt = 0; attempt < 2 && !done; attempt += 1) {
-        const reply = await callChat(model, [
-          { role: 'system', content: sys },
-          { role: 'user', content: user },
-        ], { temperature: 0.2, timeoutMs: 180000 });
+        const hint = attempt === 0
+          ? ''
+          : '\n\n注意：上一次的输出无法解析为长度恰好 ' + part.length + ' 的字符串数组。这次只输出 JSON 对象本身。';
+        const out = await runAgent({ text: sys + '\n\n' + user + hint, modelKey, timeoutMs: AGENT_TIMEOUTS.pageChunk });
         try {
-          done = normalizeTranslations(extractJson(reply), part.length);
+          done = normalizeTranslations(extractJson(out.text), part.length);
         } catch {
           done = null;
         }
@@ -340,23 +375,21 @@ export async function start(context) {
     memoryJobs.pending += 1;
     const run = async () => {
       try {
-        const settings = await readSettings();
-        const model = article.model || settings.defaultModel;
+        const modelKey = await modelKeyFor(article);
         const existing = await readJson(paths.memory, {});
-        const digest = memoryDigest(existing).slice(0, 2500);
+        const digest = memoryDigest(existing).slice(0, 2000);
         const sys = [
           '你是阅读应用的长期记忆整理模块。根据用户刚翻译的论文片段（原文与译文），提炼值得长期记住的信息。',
           '只输出严格 JSON：{"terms":[{"src":"英文术语","dst":"采用的中文译法"}],"interests":["研究方向或主题短语"],"preferences":["翻译或阅读偏好"],"summary":"用一句中文概括这篇论文讲了什么"}',
           '要求：只依据给定内容，不编造；terms 挑 3-12 个最重要且可复用的术语；interests 和 preferences 各 0-4 条，没有就给空数组；summary 不超过 60 字。',
+          '只输出 JSON 对象本身，不要代码块标记。',
+          NO_TOOLS,
           digest,
-        ].filter(Boolean).join('\n');
+        ].filter(Boolean).join('\n\n');
         const user = '论文标题：' + article.title + '\n本页原文与译文：\n'
           + pairs.map((p) => '原文：' + p.src + '\n译文：' + p.dst).join('\n\n');
-        const reply = await callChat(model, [
-          { role: 'system', content: sys },
-          { role: 'user', content: user },
-        ], { temperature: 0.2, timeoutMs: 120000 });
-        const parsed = extractJson(reply);
+        const out = await runAgent({ text: sys + '\n\n' + user, modelKey, timeoutMs: AGENT_TIMEOUTS.memory });
+        const parsed = extractJson(out.text);
         await withLock(async () => {
           const latest = await readJson(paths.memory, {});
           const merged = mergeMemory(latest, parsed, article);
@@ -385,6 +418,16 @@ export async function start(context) {
     return a;
   }
 
+  async function saveArticleSession(articleId, sessionId) {
+    await withLock(async () => {
+      const list = await readArticles();
+      const target = list.find((x) => x.id === articleId);
+      if (!target) return;
+      target.agentSessionId = sessionId;
+      await writeJsonAtomic(paths.articles, list);
+    });
+  }
+
   async function readChat(id) {
     const list = await readJson(join(paths.chats, id + '.json'), []);
     return Array.isArray(list) ? list : [];
@@ -398,37 +441,69 @@ export async function start(context) {
     const text = String(body?.text || '').trim().slice(0, 4000);
     if (!text) throw new HttpError(400, 'EMPTY_MESSAGE', '请输入问题');
     const quote = String(body?.quote || '').trim().slice(0, 4000);
-    const pageText = String(body?.pageText || '').trim().slice(0, 8000);
-    const settings = await readSettings();
-    const model = article.model || settings.defaultModel;
+    const pageText = String(body?.pageText || '').trim().slice(0, 6000);
+    const modelKey = await modelKeyFor(article);
     const mem = await readJson(paths.memory, {});
-    const digest = memoryDigest(mem).slice(0, 3000);
+    const digest = memoryDigest(mem).slice(0, 2000);
     const userContent = quote
       ? '【选中片段】\n> ' + quote.replace(/\n/g, '\n> ') + '\n\n【我的问题】\n' + text
       : text;
-    const userMsg = { role: 'user', content: userContent, ts: Date.now(), model };
+    const userMsg = { role: 'user', content: userContent, ts: Date.now() };
     const history = await readChat(article.id);
     history.push(userMsg);
     await withLock(() => writeJsonAtomic(join(paths.chats, article.id + '.json'), history));
 
-    const sys = [
-      '你是「文献精读」中的论文阅读助手，正在陪用户精读论文《' + article.title + '》。',
-      '用简体中文回答，准确、简洁、条理清晰；不要编造原文没有的内容，不确定时直接说明；可以引用原文短句佐证。',
+    const existingSession = typeof article.agentSessionId === 'string' ? article.agentSessionId : '';
+    let carry = '';
+    if (!existingSession) {
+      const prior = history.slice(0, -1).slice(-6);
+      if (prior.length) {
+        carry = '此前对话记录（来自更早的会话，供参考）：\n' + prior.map((m) => {
+          const c = String(m.content || '').replace(/^【选中片段】\n[\s\S]*?\n\n【我的问题】\n/, '（引用了片段）');
+          return (m.role === 'user' ? '用户：' : '助手：') + c.slice(0, 600);
+        }).join('\n');
+      }
+    }
+
+    const prompt = [
+      '你是「文献精读」里的论文阅读助手，正在陪用户精读论文《' + article.title + '》。',
+      '请用简体中文回答用户的问题：准确、简洁、条理清晰；不要编造原文没有的内容，不确定时直接说明；可以引用原文短句佐证。',
+      NO_TOOLS,
       digest,
       pageText ? '【当前页原文（文本提取，可能含换行噪声）】\n' + pageText : '',
+      carry,
+      quote ? '【选中片段】\n> ' + quote.replace(/\n/g, '\n> ') : '',
+      '【我的问题】\n' + text,
     ].filter(Boolean).join('\n\n');
-    const recent = history.slice(-24).map((m) => ({ role: m.role, content: m.content }));
+
     let reply;
+    let newSessionId = existingSession;
     try {
-      reply = await callChat(model, [{ role: 'system', content: sys }, ...recent], { temperature: 0.5, timeoutMs: 180000 });
+      const out = await runAgent({
+        text: prompt,
+        sessionId: existingSession || undefined,
+        whenBusy: existingSession ? 'queue' : undefined,
+        modelKey,
+        timeoutMs: AGENT_TIMEOUTS.chat,
+      });
+      reply = out.text;
+      newSessionId = out.sessionId || existingSession;
     } catch (error) {
-      // 模型调用失败时不保留这条没有回复的用户消息，避免下次重试重复
+      // 调用失败时不保留这条没有回复的用户消息，避免下次重试重复
       const idx = history.lastIndexOf(userMsg);
       if (idx >= 0) history.splice(idx, 1);
       await withLock(() => writeJsonAtomic(join(paths.chats, article.id + '.json'), history));
+      if (existingSession && error && (error.code === 'SESSION_NOT_FOUND' || error.code === 'AGENT_QUESTION')) {
+        article.agentSessionId = '';
+        await saveArticleSession(article.id, '');
+      }
       throw error;
     }
-    const assistantMsg = { role: 'assistant', content: reply, ts: Date.now(), model };
+    if (newSessionId && newSessionId !== article.agentSessionId) {
+      article.agentSessionId = newSessionId;
+      await saveArticleSession(article.id, newSessionId);
+    }
+    const assistantMsg = { role: 'assistant', content: reply, ts: Date.now(), model: modelKey || undefined };
     history.push(assistantMsg);
     await withLock(() => writeJsonAtomic(join(paths.chats, article.id + '.json'), history));
     return { messages: history };
@@ -445,18 +520,17 @@ export async function start(context) {
     if (cached && !force && Array.isArray(cached.paragraphs) && cached.paragraphs.length) {
       return { page: pageNo, cached: true, paragraphs: cached.paragraphs, translatedAt: cached.translatedAt, model: cached.model };
     }
-    const settings = await readSettings();
-    const model = article.model || settings.defaultModel;
-    const translations = await translateParagraphs(clean, article.title, model);
+    const modelKey = await modelKeyFor(article);
+    const translations = await translateParagraphs(clean, article.title, modelKey);
     const pairs = clean.map((src, i) => ({ src, dst: translations[i] }));
-    const record = { page: pageNo, paragraphs: pairs, translatedAt: Date.now(), model };
+    const record = { page: pageNo, paragraphs: pairs, translatedAt: Date.now(), model: modelKey };
     await withLock(async () => {
       const latest = await readPages(article.id);
       latest[String(pageNo)] = record;
       await writeJsonAtomic(join(paths.pages, article.id + '.json'), latest);
     });
     enqueueMemoryJob(article, pairs);
-    return { page: pageNo, cached: false, paragraphs: pairs, translatedAt: record.translatedAt, model };
+    return { page: pageNo, cached: false, paragraphs: pairs, translatedAt: record.translatedAt, model: record.model };
   }
 
   async function readBody(request, limit) {
@@ -518,41 +592,51 @@ export async function start(context) {
     if (api[0] === 'settings') {
       if (method === 'GET') {
         const settings = await readSettings();
-        const resolved = await resolveKey(settings);
-        return sendJson(response, 200, {
-          defaultModel: settings.defaultModel,
-          baseUrl: settings.baseUrl,
-          hasKey: Boolean(resolved.key),
-          keySource: resolved.source,
-        });
+        let defaultKey = settings.defaultModel || '';
+        try {
+          const catalog = await loadModels(false);
+          if (!defaultKey || !catalog.list.some((m) => m.key === defaultKey)) defaultKey = catalog.defaultKey || defaultKey;
+        } catch (error) {
+          context.logger.warn('models.failed', { message: String(error?.message || '').slice(0, 160) });
+        }
+        return sendJson(response, 200, { defaultModel: defaultKey, modelSource: 'mcode' });
       }
       if (method === 'POST') {
         const body = await readJsonBody(request);
+        let next = '';
+        if (typeof body.defaultModel === 'string' && body.defaultModel.trim()) {
+          const key = body.defaultModel.trim().slice(0, 160);
+          let catalog = null;
+          try { catalog = await loadModels(false); } catch { catalog = null; }
+          if (catalog && catalog.list.length && !catalog.list.some((m) => m.key === key)) {
+            throw new HttpError(400, 'MODEL_NOT_FOUND', '所选模型当前不可用，请重新选择');
+          }
+          next = key;
+        }
         await withLock(async () => {
           const cur = await readSettings();
-          const next = { ...cur };
-          if (typeof body.defaultModel === 'string' && body.defaultModel.trim()) next.defaultModel = body.defaultModel.trim().slice(0, 80);
-          if (typeof body.baseUrl === 'string' && body.baseUrl.trim()) next.baseUrl = body.baseUrl.trim().slice(0, 200);
-          if (body.clearKey === true) next.apiKey = '';
-          if (typeof body.apiKey === 'string' && body.apiKey.trim()) next.apiKey = body.apiKey.trim().slice(0, 300);
-          await writeJsonAtomic(paths.settings, next);
+          await writeJsonAtomic(paths.settings, { ...cur, defaultModel: next });
         });
-        modelsCache.at = 0;
-        modelsCache.ids = [];
-        const settings2 = await readSettings();
-        const resolved = await resolveKey(settings2);
-        return sendJson(response, 200, {
-          defaultModel: settings2.defaultModel,
-          baseUrl: settings2.baseUrl,
-          hasKey: Boolean(resolved.key),
-          keySource: resolved.source,
-        });
+        let effective = next;
+        try {
+          const catalog = await loadModels(false);
+          if (!effective || !catalog.list.some((m) => m.key === effective)) effective = catalog.defaultKey || effective;
+        } catch { /* ignore */ }
+        return sendJson(response, 200, { defaultModel: effective, modelSource: 'mcode' });
       }
     }
 
     if (api[0] === 'models' && method === 'GET') {
-      const ids = await listModels(url.searchParams.get('refresh') === '1');
-      return sendJson(response, 200, { models: ids });
+      let list = [];
+      let defaultKey = '';
+      try {
+        const catalog = await loadModels(url.searchParams.get('refresh') === '1');
+        list = catalog.list;
+        defaultKey = catalog.defaultKey;
+      } catch (error) {
+        context.logger.warn('models.failed', { message: String(error?.message || '').slice(0, 160) });
+      }
+      return sendJson(response, 200, { models: list, defaultModel: defaultKey });
     }
 
     if (api[0] === 'translate-selection' && method === 'POST') {
@@ -564,9 +648,8 @@ export async function start(context) {
       if (body?.articleId) {
         try { article = await findArticle(String(body.articleId)); } catch { article = null; }
       }
-      const settings = await readSettings();
-      const model = article?.model || settings.defaultModel;
-      const translation = await translateSelection(text, article?.title || '', model);
+      const modelKey = await modelKeyFor(article);
+      const translation = await translateSelection(text, article?.title || '', modelKey);
       return sendJson(response, 200, { translation });
     }
 
@@ -611,7 +694,7 @@ export async function start(context) {
           }
           const id = randomBytes(4).toString('hex');
           const title = name.replace(/\.pdf$/i, '').replace(/[_]+/g, ' ').trim().slice(0, 160) || '未命名文献';
-          const article = { id, title, fileName: name, size: buf.length, pageCount, addedAt: Date.now(), lastPage: 1, model: '' };
+          const article = { id, title, fileName: name, size: buf.length, pageCount, addedAt: Date.now(), lastPage: 1, model: '', agentSessionId: '' };
           await withLock(async () => {
             await writeFile(join(paths.pdfs, id + '.pdf'), buf);
             const list = await readArticles();
@@ -635,7 +718,7 @@ export async function start(context) {
               if (typeof body.title === 'string' && body.title.trim()) target.title = body.title.trim().slice(0, 160);
               if (Number.isFinite(Number(body.pageCount)) && Number(body.pageCount) > 0) target.pageCount = Math.min(9999, Math.floor(Number(body.pageCount)));
               if (Number.isFinite(Number(body.lastPage)) && Number(body.lastPage) > 0) target.lastPage = Math.min(9999, Math.floor(Number(body.lastPage)));
-              if (typeof body.model === 'string') target.model = body.model.trim().slice(0, 80);
+              if (typeof body.model === 'string') target.model = body.model.trim().slice(0, 160);
               await writeJsonAtomic(paths.articles, list);
               return sendJson(response, 200, { article: target });
             });
@@ -666,6 +749,7 @@ export async function start(context) {
           }
           if (method === 'DELETE') {
             await withLock(() => writeJsonAtomic(join(paths.chats, id + '.json'), []));
+            if (article.agentSessionId) await saveArticleSession(id, '');
             return sendJson(response, 200, { messages: [] });
           }
         }

@@ -18,7 +18,7 @@
         <ul id="article-list" class="article-list" aria-label="文献列表"></ul>
         <div class="sidebar-foot">
           <button id="btn-settings" class="btn btn-ghost btn-sm" type="button">设置</button>
-          <span id="key-status" class="key-status" role="status">检查 Key…</span>
+          <span id="key-status" class="key-status" role="status">AI 来自 MCode</span>
         </div>
       </aside>
 
@@ -124,15 +124,7 @@
     <dialog id="settings-dialog" class="dialog" aria-label="设置">
       <form id="settings-form" class="dialog-form">
         <h2 class="dialog-title">设置</h2>
-        <div class="field">
-          <label for="set-key">API Key</label>
-          <input id="set-key" class="input" type="password" autocomplete="off" placeholder="留空则不修改" />
-          <p id="key-hint" class="hint"></p>
-        </div>
-        <div class="field">
-          <label for="set-base">接口地址</label>
-          <input id="set-base" class="input" type="text" placeholder="https://api.minimax.cn/v1" />
-        </div>
+        <p class="hint">翻译与对话由 MiniMax Code 的 Agent 提供，无需填写 API Key。每篇文献还可以在顶部工具栏单独选择模型。</p>
         <div class="field">
           <label for="set-model">默认模型</label>
           <select id="set-model" class="select"></select>

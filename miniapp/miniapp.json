@@ -22,5 +22,10 @@
       "minHeight": 520
     }
   },
+  "permissions": {
+    "agent": [
+      "run"
+    ]
+  },
   "mcpEndpoints": []
 }
