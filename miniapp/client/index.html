@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>文献精读</title>
+    <link rel="stylesheet" href="/assets/app.css" />
+  </head>
+  <body>
+    <div id="app" class="app side-open panel-open">
+      <aside class="sidebar" aria-label="文献库">
+        <div class="sidebar-head">
+          <h1 class="app-title">文献精读</h1>
+          <button id="btn-add" class="btn btn-primary btn-sm" type="button">导入 PDF</button>
+          <input id="file-input" type="file" accept="application/pdf,.pdf" hidden />
+        </div>
+        <p id="library-empty" class="lib-empty">还没有文献。点「导入 PDF」开始。</p>
+        <ul id="article-list" class="article-list" aria-label="文献列表"></ul>
+        <div class="sidebar-foot">
+          <button id="btn-settings" class="btn btn-ghost btn-sm" type="button">设置</button>
+          <span id="key-status" class="key-status" role="status">检查 Key…</span>
+        </div>
+      </aside>
+
+      <main class="main">
+        <header class="toolbar">
+          <button id="btn-side" class="btn btn-ghost btn-sm" type="button" aria-label="展开或收起文献库" title="文献库">目录</button>
+          <span id="doc-title" class="doc-title">未打开文献</span>
+          <div class="tool-group" role="group" aria-label="翻页与缩放">
+            <button id="btn-prev" class="btn btn-ghost btn-sm" type="button" aria-label="上一页" title="上一页">‹</button>
+            <label class="page-ind">
+              <span class="sr-only">当前页</span>
+              <input id="page-input" class="page-input" type="number" min="1" value="1" inputmode="numeric" aria-label="页码" />
+              <span>/</span>
+              <span id="page-total">0</span>
+            </label>
+            <button id="btn-next" class="btn btn-ghost btn-sm" type="button" aria-label="下一页" title="下一页">›</button>
+            <button id="btn-zoom-out" class="btn btn-ghost btn-sm" type="button" aria-label="缩小">−</button>
+            <span id="zoom-label" class="zoom-label">100%</span>
+            <button id="btn-zoom-in" class="btn btn-ghost btn-sm" type="button" aria-label="放大">+</button>
+          </div>
+          <div class="tool-group tool-right">
+            <button id="btn-translate-page" class="btn btn-primary btn-sm" type="button" disabled>翻译整页</button>
+            <label class="model-pick">
+              <span class="sr-only">模型</span>
+              <select id="model-select" class="select" aria-label="选择模型" disabled></select>
+            </label>
+            <button id="btn-panel" class="btn btn-ghost btn-sm" type="button" aria-label="展开或收起右侧面板" title="AI 面板">面板</button>
+          </div>
+        </header>
+
+        <section id="viewer-wrap" class="viewer-wrap" aria-label="论文阅读区">
+          <div id="empty-state" class="empty-state">
+            <h2>导入一篇 PDF，开始精读</h2>
+            <p>划选文字即可翻译或问 AI；一键翻译整页；每篇文章拥有独立的 AI 对话，译文会自动沉淀成长期记忆。</p>
+          </div>
+          <div id="viewer" class="viewer" hidden>
+            <div id="page-box" class="page-box">
+              <canvas id="pdf-canvas" aria-label="PDF 页面内容"></canvas>
+              <div id="text-layer" class="text-layer"></div>
+            </div>
+          </div>
+          <div id="loading" class="viewer-loading" role="status" hidden>正在加载 PDF…</div>
+          <div id="sel-toolbar" class="sel-toolbar" role="toolbar" aria-label="选中文字操作" hidden>
+            <button id="sel-translate" class="btn btn-sm" type="button">翻译</button>
+            <button id="sel-ask" class="btn btn-sm" type="button">问 AI</button>
+          </div>
+          <div id="sel-popover" class="sel-popover" role="dialog" aria-label="选中文字翻译" hidden>
+            <div class="pop-head">
+              <span class="pop-label">译文</span>
+              <button id="pop-close" class="btn btn-ghost btn-xs" type="button" aria-label="关闭译文">×</button>
+            </div>
+            <blockquote id="pop-source" class="pop-source"></blockquote>
+            <div id="pop-body" class="pop-body"></div>
+          </div>
+        </section>
+      </main>
+
+      <aside id="rightpanel" class="rightpanel" aria-label="AI 对话与译文">
+        <div class="panel-tabs" role="tablist" aria-label="右侧面板">
+          <button class="panel-tab is-active" type="button" role="tab" data-tab="chat" aria-selected="true">AI 对话</button>
+          <button class="panel-tab" type="button" role="tab" data-tab="page" aria-selected="false">本页译文</button>
+          <button class="panel-tab" type="button" role="tab" data-tab="memory" aria-selected="false">长期记忆</button>
+        </div>
+
+        <section id="panel-chat" class="panel-body panel-chat" role="tabpanel" aria-label="AI 对话">
+          <p id="chat-empty" class="panel-empty">打开一篇文献后，这里就是你和 AI 关于这篇论文的专属对话；每篇文章都会自动新开一个会话。</p>
+          <div id="chat-list" class="chat-list"></div>
+          <div id="chat-quote" class="quote-chip" hidden>
+            <span class="quote-label">引用</span>
+            <span id="chat-quote-text" class="quote-text"></span>
+            <button id="chat-quote-clear" class="btn btn-ghost btn-xs" type="button" aria-label="移除引用">×</button>
+          </div>
+          <form id="chat-form" class="chat-form">
+            <label class="sr-only" for="chat-input">向 AI 提问</label>
+            <textarea id="chat-input" class="chat-input" rows="2" placeholder="就这篇论文提问，Enter 发送，Shift+Enter 换行"></textarea>
+            <button id="chat-send" class="btn btn-primary btn-sm" type="submit">发送</button>
+          </form>
+        </section>
+
+        <section id="panel-page" class="panel-body panel-page" role="tabpanel" aria-label="本页译文" hidden>
+          <div class="panel-head-row">
+            <span id="trans-meta" class="meta">尚未翻译本页</span>
+            <span class="tool-group">
+              <button id="btn-retranslate" class="btn btn-ghost btn-xs" type="button">重译</button>
+              <label class="check"><input id="show-src" type="checkbox" checked /> 显示原文</label>
+            </span>
+          </div>
+          <div id="trans-list" class="trans-list" hidden></div>
+          <p id="trans-empty" class="panel-empty">点上方「翻译整页」，整页译文会出现在这里，并自动整理进长期记忆。</p>
+        </section>
+
+        <section id="panel-memory" class="panel-body panel-memory" role="tabpanel" aria-label="长期记忆" hidden>
+          <div class="panel-head-row">
+            <span id="memory-meta" class="meta">长期记忆</span>
+            <button id="btn-memory-refresh" class="btn btn-ghost btn-xs" type="button">刷新</button>
+          </div>
+          <div id="memory-pending" class="memory-pending" role="status" hidden>正在整理长期记忆…</div>
+          <div id="memory-body" class="memory-body"></div>
+        </section>
+      </aside>
+    </div>
+
+    <dialog id="settings-dialog" class="dialog" aria-label="设置">
+      <form id="settings-form" class="dialog-form">
+        <h2 class="dialog-title">设置</h2>
+        <div class="field">
+          <label for="set-key">API Key</label>
+          <input id="set-key" class="input" type="password" autocomplete="off" placeholder="留空则不修改" />
+          <p id="key-hint" class="hint"></p>
+        </div>
+        <div class="field">
+          <label for="set-base">接口地址</label>
+          <input id="set-base" class="input" type="text" placeholder="https://api.minimax.cn/v1" />
+        </div>
+        <div class="field">
+          <label for="set-model">默认模型</label>
+          <select id="set-model" class="select"></select>
+        </div>
+        <div class="dialog-actions">
+          <button id="set-cancel" class="btn" type="button">取消</button>
+          <button id="set-save" class="btn btn-primary" type="submit">保存</button>
+        </div>
+      </form>
+    </dialog>
+    <div id="toast" class="toast" role="status" hidden></div>
+    <script type="module" src="/assets/app.js"></script>
+  </body>
+</html>
