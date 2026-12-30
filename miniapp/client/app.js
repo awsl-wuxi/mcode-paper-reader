@@ -17,6 +17,7 @@ const S = {
   pageCount: 0,
   pageNum: 1,
   zoom: 1,
+  zoomAnchor: null,
   fitScale: 1,
   renderToken: 0,
   renderTask: null,
@@ -40,6 +41,8 @@ const S = {
 
 let openToken = 0;
 let toastTimer = null;
+let zoomWheelTimer = 0;
+let zoomWheelPending = null;
 
 /* ------------------------------ 基础工具 ------------------------------ */
 
@@ -656,6 +659,8 @@ async function renderPage() {
   const articleId = S.current.id;
   const pageNum = S.pageNum;
   const token = ++S.renderToken;
+  const zoomAnchor = S.zoomAnchor;
+  S.zoomAnchor = null;
   if (S.renderTask) {
     try { S.renderTask.cancel(); } catch { /* ignore */ }
     S.renderTask = null;
@@ -724,6 +729,7 @@ async function renderPage() {
     $('page-total').textContent = String(S.pageCount);
     updatePagerButtons();
     setLoading(false);
+    applyZoomAnchor(zoomAnchor);
 
     if (S.current && S.current.id === articleId) {
       S.current.lastPage = pageNum;
@@ -749,20 +755,71 @@ function goToPage(n) {
   $('page-input').value = String(target);
   if (target === S.pageNum) return;
   S.pageNum = target;
+  S.zoomAnchor = null;
   hideSelToolbar();
   closePopover();
   $('viewer-wrap').scrollTop = 0;
   renderPage();
 }
 
-function setZoom(next) {
+/**
+ * 缩放到 next（0.5–3）。anchorClient 为希望保持不动的屏幕坐标（默认阅读区中心），
+ * 重新渲染后把原来位于该点的页面内容移回原点，避免放大后找不到刚才在看的地方。
+ */
+function setZoom(next, anchorClient) {
   const z = Math.max(0.5, Math.min(3, Math.round(next * 100) / 100));
   if (z === S.zoom) return;
+  const box = $('page-box');
+  const wrap = $('viewer-wrap');
+  if (box && wrap && S.pdf) {
+    const r = box.getBoundingClientRect();
+    const w = wrap.getBoundingClientRect();
+    const hasPointer = anchorClient && Number.isFinite(anchorClient.x) && Number.isFinite(anchorClient.y);
+    const cx = hasPointer ? anchorClient.x : w.left + w.width / 2;
+    const cy = hasPointer ? anchorClient.y : w.top + w.height / 2;
+    if (r.width > 0 && r.height > 0) {
+      S.zoomAnchor = {
+        fx: Math.max(0, Math.min(1, (cx - r.left) / r.width)),
+        fy: Math.max(0, Math.min(1, (cy - r.top) / r.height)),
+        x: cx,
+        y: cy,
+      };
+    }
+  }
   S.zoom = z;
   updateZoomLabel();
   updatePagerButtons();
   saveView();
   if (S.pdf && S.current) renderPage();
+}
+
+function applyZoomAnchor(anchor) {
+  if (!anchor) return;
+  const wrap = $('viewer-wrap');
+  const box = $('page-box');
+  if (!wrap || !box) return;
+  const r = box.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return;
+  const dx = (r.left + anchor.fx * r.width) - anchor.x;
+  const dy = (r.top + anchor.fy * r.height) - anchor.y;
+  if (dx || dy) wrap.scrollBy(dx, dy);
+}
+
+/** Ctrl/⌘ + 滚轮（含触控板双指捏合）连续缩放：合并成约 90ms 一次渲染，避免频繁重绘 */
+function queueZoom(next, clientX, clientY) {
+  zoomWheelPending = {
+    zoom: Math.max(0.5, Math.min(3, Math.round(next * 100) / 100)),
+    x: clientX,
+    y: clientY,
+  };
+  if (zoomWheelTimer) return;
+  zoomWheelTimer = setTimeout(() => {
+    zoomWheelTimer = 0;
+    const pending = zoomWheelPending;
+    zoomWheelPending = null;
+    if (!pending) return;
+    setZoom(pending.zoom, { x: pending.x, y: pending.y });
+  }, 90);
 }
 
 /* ------------------------------ 文本段落提取 ------------------------------ */
@@ -1613,6 +1670,7 @@ function bindEvents() {
 
   $('btn-zoom-out').addEventListener('click', () => setZoom(S.zoom - 0.15));
   $('btn-zoom-in').addEventListener('click', () => setZoom(S.zoom + 0.15));
+  $('zoom-label').addEventListener('click', () => setZoom(1));
 
   $('btn-translate-page').addEventListener('click', () => translateCurrentPage(false));
   $('btn-retranslate').addEventListener('click', () => translateCurrentPage(true));
@@ -1660,6 +1718,13 @@ function bindEvents() {
       updateSelectionOverlays();
     });
   }, { passive: true });
+  viewerWrap.addEventListener('wheel', (e) => {
+    if (!(e.ctrlKey || e.metaKey) || !S.pdf || !S.current) return;
+    e.preventDefault();
+    const base = zoomWheelPending ? zoomWheelPending.zoom : S.zoom;
+    const factor = Math.min(1.15, Math.max(0.87, Math.exp(-e.deltaY * 0.002)));
+    queueZoom(base * factor, e.clientX, e.clientY);
+  }, { passive: false });
 
   document.addEventListener('mousedown', (e) => {
     const target = e.target instanceof Element ? e.target : null;
@@ -1679,7 +1744,16 @@ function bindEvents() {
     );
     if (isField || e.metaKey || e.ctrlKey || e.altKey) return;
     if (!S.pdf || !S.current) return;
-    if (e.key === 'ArrowLeft') {
+    if (e.key === '+' || e.key === '=') {
+      e.preventDefault();
+      setZoom(S.zoom + 0.15);
+    } else if (e.key === '-' || e.key === '_') {
+      e.preventDefault();
+      setZoom(S.zoom - 0.15);
+    } else if (e.key === '0') {
+      e.preventDefault();
+      setZoom(1);
+    } else if (e.key === 'ArrowLeft') {
       e.preventDefault();
       goToPage(S.pageNum - 1);
     } else if (e.key === 'ArrowRight') {
