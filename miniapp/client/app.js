@@ -805,10 +805,11 @@ function applyZoomAnchor(anchor) {
   if (dx || dy) wrap.scrollBy(dx, dy);
 }
 
-/** Ctrl/⌘ + 滚轮（含触控板双指捏合）连续缩放：合并成约 90ms 一次渲染，避免频繁重绘 */
+/** Ctrl/⌘ + 滚轮与触控板双指捏合连续缩放：合并成约 90ms 一次渲染，避免频繁重绘 */
 function queueZoom(next, clientX, clientY) {
+  // 保留未取整的缩放值继续累积，避免触控板小步捏合被四舍五入吃掉
   zoomWheelPending = {
-    zoom: Math.max(0.5, Math.min(3, Math.round(next * 100) / 100)),
+    zoom: Math.max(0.5, Math.min(3, next)),
     x: clientX,
     y: clientY,
   };
@@ -1718,11 +1719,13 @@ function bindEvents() {
       updateSelectionOverlays();
     });
   }, { passive: true });
+  // 触控板双指捏合在 Chromium 中就是 ctrlKey=true 的 wheel 事件（deltaY 通常很小），
+  // 无需按任何键，直接捏合即可缩放文章页面。
   viewerWrap.addEventListener('wheel', (e) => {
     if (!(e.ctrlKey || e.metaKey) || !S.pdf || !S.current) return;
     e.preventDefault();
     const base = zoomWheelPending ? zoomWheelPending.zoom : S.zoom;
-    const factor = Math.min(1.15, Math.max(0.87, Math.exp(-e.deltaY * 0.002)));
+    const factor = Math.min(1.25, Math.max(0.8, Math.exp(-e.deltaY * 0.01)));
     queueZoom(base * factor, e.clientX, e.clientY);
   }, { passive: false });
 
