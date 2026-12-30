@@ -117,7 +117,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .viewer-loading { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--mcode-text-muted); background: color-mix(in srgb, var(--mcode-bg-secondary) 80%, transparent); }
 
 .sel-toolbar { position: fixed; z-index: 50; display: flex; gap: 4px; padding: 4px; background: var(--mcode-surface); border: 1px solid var(--mcode-border); border-radius: 10px; box-shadow: 0 0 20px rgb(10 10 10 / 8%); }
-.sel-popover { position: fixed; z-index: 60; width: 350px; max-width: calc(100vw - 24px); max-height: min(60vh, 460px); overflow-y: auto; padding: 10px 12px; background: var(--mcode-surface); border: 1px solid var(--mcode-border); border-radius: 12px; box-shadow: 0 0 20px rgb(10 10 10 / 8%); }
+.sel-popover { position: fixed; z-index: 60; width: 350px; max-width: calc(100vw - 24px); max-height: min(60vh, 460px); overflow-y: auto; overscroll-behavior: contain; padding: 10px 12px; background: var(--mcode-surface); border: 1px solid var(--mcode-border); border-radius: 12px; box-shadow: 0 0 20px rgb(10 10 10 / 8%); }
 .pop-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
 .pop-label { font-size: 12px; color: var(--mcode-text-muted); }
 .pop-source { margin: 0 0 8px; padding-left: 8px; border-left: 2px solid var(--mcode-border); color: var(--mcode-text-muted); font-size: 12px; white-space: pre-wrap; word-break: break-word; max-height: 72px; overflow: hidden; }

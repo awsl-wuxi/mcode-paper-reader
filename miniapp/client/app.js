@@ -661,6 +661,7 @@ async function renderPage() {
     S.renderTask = null;
   }
   hideSelToolbar();
+  closePopover();
   setLoading(true, '正在渲染页面…');
 
   try {
@@ -915,6 +916,7 @@ function hideSelToolbar() {
 function closePopover() {
   const pop = $('sel-popover');
   if (pop) pop.hidden = true;
+  if (S.selection) S.selection.range = null;
   S.selSeq += 1;
 }
 
@@ -940,33 +942,89 @@ function onSelectionEnd() {
     hideSelToolbar();
     return;
   }
-  S.selection = { text: text.slice(0, 5000), rect: { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height } };
+  S.selection = {
+    text: text.slice(0, 5000),
+    rect: { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height },
+    range: range.cloneRange(),
+  };
   showSelToolbar(S.selection.rect);
+}
+
+function readerViewport() {
+  const wrap = $('viewer-wrap');
+  if (wrap) {
+    const r = wrap.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) return r;
+  }
+  return { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight, width: window.innerWidth, height: window.innerHeight };
+}
+
+function liveSelectionRect() {
+  const selection = S.selection;
+  if (!selection) return null;
+  if (selection.range) {
+    try {
+      const r = selection.range.getBoundingClientRect();
+      if (r && (r.width > 0 || r.height > 0)) return r;
+    } catch { /* ignore */ }
+  }
+  return selection.rect || null;
 }
 
 function showSelToolbar(rect) {
   const bar = $('sel-toolbar');
   if (!bar) return;
+  const v = readerViewport();
   bar.hidden = false;
   const bw = bar.offsetWidth || 132;
   const bh = bar.offsetHeight || 36;
   let left = rect.left + rect.width / 2 - bw / 2;
-  left = Math.max(8, Math.min(window.innerWidth - bw - 8, left));
+  left = Math.max(v.left + 8, Math.min(v.right - bw - 8, left));
   let top = rect.top - bh - 8;
-  if (top < 8) top = Math.min(window.innerHeight - bh - 8, rect.bottom + 8);
+  if (top < v.top + 8) top = Math.min(v.bottom - bh - 8, rect.bottom + 8);
   bar.style.left = Math.round(left) + 'px';
   bar.style.top = Math.round(top) + 'px';
 }
 
 function placePopover(rect) {
   const pop = $('sel-popover');
+  const v = readerViewport();
+  // 弹层始终限制在阅读区内，避免盖住工具栏、侧栏或右侧对话面板
+  pop.style.maxWidth = Math.max(180, Math.min(350, Math.round(v.width - 24))) + 'px';
   const pw = pop.offsetWidth || 350;
   const ph = pop.offsetHeight || 160;
-  const left = Math.max(12, Math.min(window.innerWidth - pw - 12, rect.left));
+  const minLeft = v.left + 12;
+  const maxLeft = Math.max(minLeft, v.right - pw - 12);
+  const left = Math.max(minLeft, Math.min(maxLeft, rect.left));
+  const minTop = v.top + 12;
+  const maxTop = Math.max(minTop, v.bottom - ph - 12);
   let top = rect.bottom + 10;
-  if (top + ph > window.innerHeight - 12) top = Math.max(12, rect.top - ph - 10);
+  if (top > v.bottom - 12) top = rect.top - ph - 10;
+  top = Math.max(minTop, Math.min(maxTop, top));
   pop.style.left = Math.round(left) + 'px';
   pop.style.top = Math.round(top) + 'px';
+}
+
+/**
+ * 划选译文弹层 / 操作条跟随选中的文字：阅读区滚动时重新贴住选区定位，
+ * 选区滚出可见范围就自动收起，不再固定在屏幕上遮挡其他内容。
+ */
+function updateSelectionOverlays() {
+  const pop = $('sel-popover');
+  const bar = $('sel-toolbar');
+  const popOpen = Boolean(pop && !pop.hidden);
+  const barOpen = Boolean(bar && !bar.hidden);
+  if (!popOpen && !barOpen) return;
+  const rect = liveSelectionRect();
+  const v = readerViewport();
+  const visible = Boolean(rect) && rect.bottom > v.top && rect.top < v.bottom && rect.right > v.left && rect.left < v.right;
+  if (!visible) {
+    hideSelToolbar();
+    closePopover();
+    return;
+  }
+  if (barOpen) showSelToolbar(rect);
+  if (popOpen) placePopover(rect);
 }
 
 async function translateSelectedText() {
@@ -980,7 +1038,7 @@ async function translateSelectedText() {
   body.classList.remove('is-error');
   body.textContent = '正在翻译…';
   pop.hidden = false;
-  placePopover(selection.rect);
+  updateSelectionOverlays();
   const seq = ++S.selSeq;
   try {
     const result = await api('/api/translate-selection', {
@@ -990,12 +1048,12 @@ async function translateSelectedText() {
     });
     if (seq !== S.selSeq) return;
     body.textContent = (result && result.translation) || '（没有译文）';
-    placePopover(selection.rect);
+    updateSelectionOverlays();
   } catch (err) {
     if (seq !== S.selSeq) return;
     body.classList.add('is-error');
     body.textContent = (err && err.message) || '翻译失败';
-    placePopover(selection.rect);
+    updateSelectionOverlays();
   }
 }
 
@@ -1594,6 +1652,14 @@ function bindEvents() {
   const viewerWrap = $('viewer-wrap');
   viewerWrap.addEventListener('mouseup', () => { setTimeout(onSelectionEnd, 0); });
   viewerWrap.addEventListener('touchend', () => { setTimeout(onSelectionEnd, 0); });
+  let overlayRaf = 0;
+  viewerWrap.addEventListener('scroll', () => {
+    if (overlayRaf) return;
+    overlayRaf = requestAnimationFrame(() => {
+      overlayRaf = 0;
+      updateSelectionOverlays();
+    });
+  }, { passive: true });
 
   document.addEventListener('mousedown', (e) => {
     const target = e.target instanceof Element ? e.target : null;
